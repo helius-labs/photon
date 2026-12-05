@@ -55,25 +55,31 @@ pub struct GetValidityProofResponse {
     pub context: Context,
 }
 
+fn validate_request(request: &GetValidityProofRequest) -> Result<(), PhotonApiError> {
+    if request.hashes.is_empty()
+        && request.new_addresses.is_empty()
+        && request.new_addresses_with_trees.is_empty()
+    {
+        return Err(PhotonApiError::InvalidParams(
+            "No hashes or new addresses provided for proof generation".to_string(),
+        ));
+    }
+    if !request.new_addresses_with_trees.is_empty() && !request.new_addresses.is_empty() {
+        return Err(PhotonApiError::InvalidParams(
+            "Cannot provide both newAddresses and newAddressesWithTree".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn get_validity_proof(
     conn: &DatabaseConnection,
     prover_url: &str,
     prover_api_key: Option<&str>,
     mut request: GetValidityProofRequest,
 ) -> Result<GetValidityProofResponse, PhotonApiError> {
-    if request.hashes.is_empty()
-        && request.new_addresses.is_empty()
-        && request.new_addresses_with_trees.is_empty()
-    {
-        return Err(PhotonApiError::ValidationError(
-            "No hashes or new addresses provided for proof generation".to_string(),
-        ));
-    }
-    if !request.new_addresses_with_trees.is_empty() && !request.new_addresses.is_empty() {
-        return Err(PhotonApiError::ValidationError(
-            "Cannot provide both newAddresses and newAddressesWithTree".to_string(),
-        ));
-    }
+    validate_request(&request)?;
     if !request.new_addresses.is_empty() {
         request.new_addresses_with_trees = request
             .new_addresses
@@ -218,4 +224,118 @@ pub async fn get_validity_proof(
         value: v1_value,
         context,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonrpsee::core::Error as RpcError;
+    use jsonrpsee::types::ErrorObjectOwned;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    #[test]
+    fn validate_request_rejects_empty_and_conflicting_address_inputs() {
+        let empty = GetValidityProofRequest {
+            hashes: vec![],
+            new_addresses: vec![],
+            new_addresses_with_trees: vec![],
+        };
+        assert_eq!(
+            validate_request(&empty),
+            Err(PhotonApiError::InvalidParams(
+                "No hashes or new addresses provided for proof generation".to_string(),
+            ))
+        );
+
+        let address = SerializablePubkey::from([1u8; 32]);
+        let tree = SerializablePubkey::from([2u8; 32]);
+        let both = GetValidityProofRequest {
+            hashes: vec![],
+            new_addresses: vec![address],
+            new_addresses_with_trees: vec![AddressWithTree { address, tree }],
+        };
+        assert_eq!(
+            validate_request(&both),
+            Err(PhotonApiError::InvalidParams(
+                "Cannot provide both newAddresses and newAddressesWithTree".to_string(),
+            ))
+        );
+
+        assert_eq!(
+            validate_request(&GetValidityProofRequest {
+                hashes: vec![Hash::from([3u8; 32])],
+                new_addresses: vec![],
+                new_addresses_with_trees: vec![],
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_request(&GetValidityProofRequest {
+                hashes: vec![],
+                new_addresses: vec![address],
+                new_addresses_with_trees: vec![],
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_request(&GetValidityProofRequest {
+                hashes: vec![],
+                new_addresses: vec![],
+                new_addresses_with_trees: vec![AddressWithTree { address, tree }],
+            }),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_request_returns_invalid_params_rpc_code() {
+        let connection = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let err = get_validity_proof(
+            &connection,
+            "http://127.0.0.1:3001",
+            None,
+            GetValidityProofRequest {
+                hashes: vec![],
+                new_addresses: vec![],
+                new_addresses_with_trees: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let rpc_error: RpcError = err.into();
+        let error: ErrorObjectOwned = rpc_error.into();
+        assert_eq!(error.code(), -32602);
+        assert_eq!(
+            error.message(),
+            "Invalid parameters: No hashes or new addresses provided for proof generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_address_fields_return_invalid_params_rpc_code() {
+        let connection = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let address = SerializablePubkey::from([1u8; 32]);
+        let tree = SerializablePubkey::from([2u8; 32]);
+        let err = get_validity_proof(
+            &connection,
+            "http://127.0.0.1:3001",
+            None,
+            GetValidityProofRequest {
+                hashes: vec![],
+                new_addresses: vec![address],
+                new_addresses_with_trees: vec![AddressWithTree { address, tree }],
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let rpc_error: RpcError = err.into();
+        let error: ErrorObjectOwned = rpc_error.into();
+        assert_eq!(error.code(), -32602);
+        assert_eq!(
+            error.message(),
+            "Invalid parameters: Cannot provide both newAddresses and newAddressesWithTree"
+        );
+    }
 }
